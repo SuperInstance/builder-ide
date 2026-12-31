@@ -1,0 +1,14 @@
+ERROR tests/drift/test_gate.py
+ERROR tests/physag/test_builder_and_check.py
+ERROR tests/physag/test_guards.py
+ERROR tests/physag/test_segment.py
+ERROR tests/physag/test_spec.py
+ERROR tests/rewind/test_ledger.py
+ERROR tests/sim/test_beacons_equivalence.py
+ERROR tests/sim/test_beacons_rules.py
+ERROR tests/usd
+FAILED tests/genbatch/test_mesh.py::test_the_old_measurement_can_still_be_asked_for
+FAILED tests/genbatch/test_o3d_geometry.py::test_a_mesh_over_the_cap_is_unchecked_not_decimated
+FAILED tests/genbatch/test_o3d_geometry.py::test_a_tighter_cap_declines_the_same_way
+FAILED tests/genbatch/test_o3d_geometry.py::test_the_check_can_be_turned_off
+FAILED tests/judge/test_backends.py::test_the_jev_backend_refuses_to_call_without_a_key
