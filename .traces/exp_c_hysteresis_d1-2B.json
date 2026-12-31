@@ -1,0 +1,231 @@
+{
+  "experiment": "exp_c_hysteresis",
+  "question": "does a hysteresis gate between perception and logic cut flip rate without costing accuracy?",
+  "model": "d1-2B",
+  "precision": "Q8",
+  "port": 8294,
+  "task": "five-way sea-state classification; ground truth from the data; controlled perceptual noise (shown!=truth with p=noise)",
+  "design": {
+    "n_trials": 6,
+    "n_steps_per_trial": 40,
+    "noise_prob": 0.35,
+    "seed": 20261031
+  },
+  "started": "2026-10-31 14:16:31",
+  "box_at_start": {
+    "ts": 1793484991.448076,
+    "load": [
+      10.33,
+      7.59,
+      6.74
+    ],
+    "mem_available_mb": 115257,
+    "gpu_util_pct": "0",
+    "gpu_mem_mb": "[N/A]",
+    "ram_used_mb": 28270,
+    "ram_total_mb": 125749,
+    "gpu_temp_c": 53.687,
+    "vdd_gpu_w": 3.937,
+    "cpu_freq_mhz": [
+      972,
+      972,
+      1674,
+      1674,
+      2601,
+      2601,
+      972,
+      972,
+      972,
+      972,
+      2601,
+      2601,
+      972,
+      972
+    ],
+    "cpu_busy_cores": 3
+  },
+  "server_log": "/home/caseydigennaro/lm-wt/liquid-study/logs/server-8294-d1-2B-Q8.log",
+  "model_seconds": 7.98,
+  "latency_ms_per_decision": {
+    "n": 240,
+    "min": 30.02,
+    "p50": 32.21,
+    "p90": 35.77,
+    "max": 94.94,
+    "mean": 33.15
+  },
+  "confidence_stats": {
+    "n": 240,
+    "min": 0.52,
+    "p50": 0.72,
+    "p90": 0.99,
+    "max": 1.0,
+    "mean": 0.75
+  },
+  "accuracy_by_shown_equals_truth": {
+    "when_shown_is_truth": 0.7975,
+    "when_shown_is_noise": 0.0,
+    "n_shown_is_truth": 158,
+    "n_shown_is_noise": 82
+  },
+  "gate_sweep": [
+    {
+      "margin": 0.0,
+      "flips": 153,
+      "flip_rate": 0.6375,
+      "accuracy": 0.525,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": 0.0
+    },
+    {
+      "margin": 0.05,
+      "flips": 153,
+      "flip_rate": 0.6375,
+      "accuracy": 0.525,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": 0.0
+    },
+    {
+      "margin": 0.1,
+      "flips": 150,
+      "flip_rate": 0.625,
+      "accuracy": 0.5125,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": -0.0125
+    },
+    {
+      "margin": 0.15,
+      "flips": 142,
+      "flip_rate": 0.5917,
+      "accuracy": 0.5125,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": -0.0125
+    },
+    {
+      "margin": 0.2,
+      "flips": 142,
+      "flip_rate": 0.5917,
+      "accuracy": 0.5125,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": -0.0125
+    },
+    {
+      "margin": 0.3,
+      "flips": 132,
+      "flip_rate": 0.55,
+      "accuracy": 0.5375,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": 0.0125
+    },
+    {
+      "margin": 0.4,
+      "flips": 123,
+      "flip_rate": 0.5125,
+      "accuracy": 0.4958,
+      "ungated_accuracy": 0.525,
+      "accuracy_delta": -0.0292
+    }
+  ],
+  "gate_sweep_per_trial": [
+    {
+      "margin": 0.0,
+      "mean_flip_rate": 0.6167,
+      "mean_accuracy": 0.525,
+      "mean_ungated_accuracy": 0.525,
+      "per_trial_flips": [
+        22,
+        26,
+        23,
+        22,
+        25,
+        30
+      ]
+    },
+    {
+      "margin": 0.1,
+      "mean_flip_rate": 0.6042,
+      "mean_accuracy": 0.5125,
+      "mean_ungated_accuracy": 0.525,
+      "per_trial_flips": [
+        22,
+        26,
+        22,
+        22,
+        23,
+        30
+      ]
+    },
+    {
+      "margin": 0.2,
+      "mean_flip_rate": 0.5708,
+      "mean_accuracy": 0.5125,
+      "mean_ungated_accuracy": 0.525,
+      "per_trial_flips": [
+        18,
+        22,
+        22,
+        22,
+        23,
+        30
+      ]
+    },
+    {
+      "margin": 0.3,
+      "mean_flip_rate": 0.5292,
+      "mean_accuracy": 0.5375,
+      "mean_ungated_accuracy": 0.525,
+      "per_trial_flips": [
+        17,
+        19,
+        22,
+        20,
+        22,
+        27
+      ]
+    }
+  ],
+  "decision_margin_stats": {
+    "n": 240,
+    "min": 0.09,
+    "p50": 0.5,
+    "p90": 0.99,
+    "max": 1.0,
+    "mean": 0.53
+  },
+  "fraction_within_0.10_of_a_flip": 0.0792,
+  "fraction_within_0.20_of_a_flip": 0.1125,
+  "trace_file": "/home/caseydigennaro/lm-wt/liquid-study/results/exp_c_trace_d1-2B.json",
+  "box_at_end": {
+    "ts": 1793485006.414486,
+    "load": [
+      9.66,
+      7.58,
+      6.75
+    ],
+    "mem_available_mb": 115303,
+    "gpu_util_pct": "15",
+    "gpu_mem_mb": "[N/A]",
+    "ram_used_mb": 28211,
+    "ram_total_mb": 125749,
+    "gpu_temp_c": 54.187,
+    "vdd_gpu_w": 7.084,
+    "cpu_freq_mhz": [
+      1080,
+      1080,
+      972,
+      972,
+      2601,
+      2601,
+      1674,
+      1674,
+      1674,
+      1674,
+      2601,
+      2601,
+      2601,
+      2601
+    ],
+    "cpu_busy_cores": 3
+  },
+  "finished": "2026-10-31 14:16:47"
+}
