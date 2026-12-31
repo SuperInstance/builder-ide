@@ -1,0 +1,42 @@
+# The worktree's own venv — dependencies are installed here, never system-wide.
+.venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/
+
+# Local service state (the ledger lives under $BUILDER_HOME, but a dev may
+# point it at the worktree)
+*.db
+*.db-wal
+*.db-shm
+artifacts/
+reports/
+
+# Build output
+build/
+dist/
+
+# The probe's ComfyUI base directory: its logs, pid and scratch are the
+# experiment's working state, not source.
+docs/lab/trellis-graph-scripts/comfy-base/logs/
+docs/lab/trellis-graph-scripts/comfy-base/temp/
+docs/lab/trellis-graph-scripts/comfy-base/output/
+docs/lab/trellis-graph-scripts/comfy-base/previews/
+docs/lab/trellis-graph-scripts/comfy-base/input/
+docs/lab/trellis-graph-scripts/comfy-base/user/
+docs/lab/trellis-graph-scripts/comfy-base/datasets/
+docs/lab/trellis-graph-scripts/comfy-base/models/
+
+# The critic seat's derived images and probed geometry are caches, not
+# sources: the recipe is the source of truth.
+core/critic/.cache/
+
+# The Rust crate's build output (tools/thor-admit is a standalone crate).
+tools/thor-admit/target/
