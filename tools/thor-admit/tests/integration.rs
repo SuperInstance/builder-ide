@@ -1,0 +1,2282 @@
+//! The integration run: synthetic memory hogs on the real box.
+//!
+//! These tests use the CPU only (no CUDA) and take the box's own stopgap
+//! lock (`~/lm-wt/heavy.lock`) while they run, so they cannot collide with
+//! another seat's heavy work. Every hog is capped, and the total memory in
+//! use stays under 60 GiB.
+//!
+//! The box state is measured, not assumed: the tests read `/proc/meminfo`
+//! and `/proc/vmstat` while they run, and the numbers they assert on are
+//! the numbers the kernel reported.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_thor-admit");
+const HOG: &str = env!("CARGO_BIN_EXE_thor-admit-hog");
+
+/// A GiB.
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The box's stopgap lock: the one every seat takes for heavy work today.
+fn heavy_lock_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join("lm-wt/heavy.lock")
+}
+
+/// The box's stopgap lock, and what a heavy test may do about it.
+enum Gate {
+    /// Skip the test: another seat is working and the wait was not allowed.
+    Skip,
+    /// Run the test. The file is the lock, when it could be taken.
+    Run(Option<std::fs::File>),
+}
+
+impl Gate {
+    /// Take the box's stopgap lock, so the test does not collide with a seat.
+    ///
+    /// The heavy tests wait for it: the box's queue of seats is exactly the
+    /// contention this daemon is meant to replace.
+    /// `THOR_ADMIT_HEAVY_WAIT_SECS` says how long to wait (zero skips the
+    /// test); `THOR_ADMIT_SKIP_HEAVY_LOCK=1` runs the test without it, which
+    /// is only for a small, bounded demonstration.
+    fn take() -> Gate {
+        use std::os::unix::io::AsRawFd;
+        if std::env::var("THOR_ADMIT_SKIP_HEAVY_LOCK").as_deref() == Ok("1") {
+            eprintln!(
+                "WARNING: running without the box's heavy lock — only for a small, \
+                 bounded demonstration"
+            );
+            return Gate::Run(None);
+        }
+        let path = heavy_lock_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(_) => return Gate::Skip,
+        };
+        let fd = file.as_raw_fd();
+        let wait: u64 = std::env::var("THOR_ADMIT_HEAVY_WAIT_SECS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0);
+        // The wait is a budget for the whole run, not for each heavy test:
+        // two tests that each wait 40 minutes are an hour of waiting.
+        let deadline = heavy_deadline(wait);
+        loop {
+            // Non-blocking first: if another seat is working, this test
+            // steps aside rather than fighting for the box.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Gate::Run(Some(file));
+            }
+            if Instant::now() >= deadline {
+                return Gate::Skip;
+            }
+            eprintln!("waiting for the box's heavy lock...");
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+}
+
+/// When this test binary started, so the heavy tests' wait is one budget.
+fn heavy_deadline(wait: u64) -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    start + Duration::from_secs(wait)
+}
+
+/// A daemon under test.
+struct DaemonUnderTest {
+    child: Child,
+    socket: PathBuf,
+    state_dir: PathBuf,
+}
+
+/// The counter that keeps every daemon under test on its own path.
+///
+/// The state directory used to be named after the process id and the daemon's
+/// arguments alone. The tests run in parallel, so every test that started a
+/// daemon with `--floor 1G` landed on the same socket, the same lease locks,
+/// the same history file and the same ledger. The counter makes each daemon's
+/// directory its own; the name makes it readable when a test leaves one
+/// behind.
+static DAEMON_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Turn a test's name into something a path can hold.
+fn slug(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// A daemon's path, reserved before the daemon starts.
+///
+/// The daemon reads a `/proc/meminfo` the test may write, so the test has to
+/// know where the daemon's state will live before the daemon is started.
+struct Reserved {
+    state_dir: PathBuf,
+    extra: Vec<String>,
+}
+
+impl DaemonUnderTest {
+    /// Reserve a path for a daemon, with the arguments it will be started
+    /// with.
+    ///
+    /// The directory is made here, not when the daemon starts, because the
+    /// test may have to write a file the daemon reads — its `/proc/meminfo`
+    /// — before the daemon is running.
+    fn reserve(name: &str, extra: &[&str]) -> Reserved {
+        let serial = DAEMON_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state_dir = std::env::temp_dir();
+        state_dir.push(format!(
+            "thor-admit-it-{}-{serial}-{}",
+            std::process::id(),
+            slug(name)
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        Reserved {
+            state_dir,
+            extra: extra.iter().map(|argument| argument.to_string()).collect(),
+        }
+    }
+
+    /// Start a daemon on the path that was reserved for it.
+    fn start(reserved: Reserved) -> DaemonUnderTest {
+        let state_dir = reserved.state_dir;
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let socket = state_dir.join("sock");
+        let mut command = Command::new(BIN);
+        command
+            .arg("daemon")
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--idle-exit")
+            .arg("600")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for argument in &reserved.extra {
+            command.arg(argument);
+        }
+        let child = command.spawn().expect("the daemon starts");
+        let daemon = DaemonUnderTest {
+            child,
+            socket,
+            state_dir,
+        };
+        daemon.wait_for_socket();
+        daemon
+    }
+
+    /// Start a daemon with a name of its own.
+    fn start_named(name: &str, extra: &[&str]) -> DaemonUnderTest {
+        DaemonUnderTest::start(DaemonUnderTest::reserve(name, extra))
+    }
+
+    fn wait_for_socket(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.socket.exists() && std::os::unix::net::UnixStream::connect(&self.socket).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the daemon did not come up on {}", self.socket.display());
+    }
+
+    fn status(&self) -> Value {
+        let output = Command::new(BIN)
+            .arg("status")
+            .arg("--socket")
+            .arg(&self.socket)
+            .arg("--json")
+            .output()
+            .expect("the status runs");
+        serde_json::from_slice(&output.stdout).expect("the status is JSON")
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.state_dir.join("daemon.log")).unwrap_or_default()
+    }
+
+    fn history(&self) -> Vec<Value> {
+        let text =
+            std::fs::read_to_string(self.state_dir.join("peaks.jsonl")).unwrap_or_default();
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+}
+
+impl Drop for DaemonUnderTest {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+/// `MemAvailable`, in bytes, as the kernel sees it right now.
+fn mem_available() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+/// The number of times the kernel's OOM killer has fired.
+fn oom_kills() -> u64 {
+    let text = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("oom_kill ") {
+            return rest.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// The one-at-a-time gate every test takes unless it is told not to.
+///
+/// The director's note (2026-10-31): 7 of 14 tests failed when the suite
+/// ran in parallel at load ~38, and all 14 passed serially. Every daemon now
+/// has a socket and a state directory of its own, so the tests no longer
+/// fight over the daemon's state — but they still share the box, and a box
+/// at load 38 delays a client's connect, a daemon's first sample and a
+/// hog's growth by seconds at a time, which the fixed waits in a test read
+/// as a failure. So the suite is serial by default, which is also the fair
+/// way to treat a box other seats are using. `THOR_ADMIT_PARALLEL_TESTS=1`
+/// opens the gate for a deliberate parallel run — the isolation is real and
+/// is tested on its own, and a parallel run under load is how that gets
+/// re-checked.
+fn serial_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if std::env::var("THOR_ADMIT_PARALLEL_TESTS").as_deref() == Ok("1") {
+        return None;
+    }
+    Some(SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// The resident set of a process, in bytes.
+fn rss_of(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+/// The CPU time a process has used, in seconds.
+fn cpu_seconds(pid: u32) -> f64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let close = text.rfind(')').unwrap_or(0);
+    let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let utime: f64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let stime: f64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    // The kernel counts in clock ticks; the Thor runs at 100 Hz.
+    (utime + stime) / 100.0
+}
+
+/// Run a command under a lease and wait for it.
+fn leased(daemon: &DaemonUnderTest, label: &str, peak: &str, command: &[&str]) -> Child {
+    leased_with_priority(daemon, label, peak, 0, command)
+}
+
+/// Run a command under a lease with a priority.
+fn leased_with_priority(
+    daemon: &DaemonUnderTest,
+    label: &str,
+    peak: &str,
+    priority: i32,
+    command: &[&str],
+) -> Child {
+    Command::new(BIN)
+        .arg("run")
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .arg("--peak")
+        .arg(peak)
+        .arg("--label")
+        .arg(label)
+        .arg("--priority")
+        .arg(priority.to_string())
+        .arg("--")
+        .args(command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the lease starts")
+}
+
+/// Read a child's output after it finishes.
+fn output_of(child: &mut Child) -> String {
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
+    let mut errors = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut errors);
+    }
+    text.push_str(&errors);
+    text
+}
+
+/// The brief's cap: a test must never take more than this much of the box.
+/// The box has 122 GiB and no swap, and the OOM this crate exists to
+/// prevent is one careless test away.
+const TEST_MEMORY_CAP_GIB: u64 = 60;
+
+/// How much of the box a test hog may leave to everything else.
+///
+/// The box is not the test's: other seats' work runs on it, and a hog that
+/// took what the box had left would push the *kernel's* OOM killer into the
+/// picture, which is the thing this daemon exists to prevent.
+const HOG_MARGIN_GIB: u64 = 16;
+
+/// How big a hog the heavy tests use.
+///
+/// The brief's scale is 30 GiB. A smaller one is for a box that is already
+/// busy: the hog is the smaller of the brief's scale and the box's real
+/// headroom less the margin, so the test never takes memory the box cannot
+/// spare. `THOR_ADMIT_HOG_GB` overrides it for a deliberate run.
+fn hog_gb() -> u64 {
+    let available = mem_available();
+    let headroom = available.saturating_sub(HOG_MARGIN_GIB * GIB) / GIB;
+    let brief = 30;
+    let chosen = match std::env::var("THOR_ADMIT_HOG_GB")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        Some(gigabytes) => gigabytes,
+        None => headroom.min(brief),
+    };
+    assert!(
+        chosen <= TEST_MEMORY_CAP_GIB,
+        "the brief caps a test's memory at {TEST_MEMORY_CAP_GIB} GiB, and {chosen} GiB \
+         was asked for"
+    );
+    chosen
+}
+
+/// The box's own total memory, in bytes.
+fn mem_total() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+/// A daemon whose view of the box's memory the test holds still.
+///
+/// The daemon reads the kernel's own file in production, so its view of the
+/// box moves with everything else that is running. That is right in
+/// production and wrong in a test: the answer the test is checking must not
+/// change because another seat's work started or finished. So the daemon is
+/// pointed at a file the test writes, and the number in it is the box's real
+/// free memory at the moment the test froze it.
+fn frozen_memory_daemon(
+    name: &str,
+    extra: &[&str],
+    total_bytes: u64,
+    available_bytes: u64,
+) -> DaemonUnderTest {
+    let mut reserved = DaemonUnderTest::reserve(name, extra);
+    let meminfo = reserved.state_dir.join("meminfo");
+    write_meminfo(&meminfo, total_bytes, available_bytes);
+    reserved.extra.push("--meminfo".to_string());
+    reserved.extra.push(meminfo.display().to_string());
+    DaemonUnderTest::start(reserved)
+}
+
+/// A scripted `/proc/meminfo`.
+///
+/// The daemon reads the kernel's own file in production. A test points it
+/// at a file the test writes, so a memory **curve** can be driven without
+/// taking the real box down to nothing — see
+/// `the_watchdog_stops_a_runaway_before_the_memory_runs_out`.
+fn write_meminfo(path: &Path, total_bytes: u64, available_bytes: u64) {
+    let kb = |bytes: u64| bytes / 1024;
+    let text = format!(
+        "MemTotal:       {total:>12} kB\n\
+         MemFree:        {free:>12} kB\n\
+         MemAvailable:   {available:>12} kB\n\
+         Buffers:              0 kB\n\
+         Cached:         {cached:>12} kB\n\
+         SwapTotal:             0 kB\n\
+         SwapFree:              0 kB\n",
+        total = kb(total_bytes),
+        free = kb(available_bytes),
+        available = kb(available_bytes),
+        cached = kb(total_bytes.saturating_sub(available_bytes)),
+    );
+    // Sideways, so the daemon never reads half a file.
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, text).unwrap();
+    std::fs::rename(&temporary, path).unwrap();
+}
+
+/// The floor that lets exactly one hog run at a time.
+///
+/// The box has `available` free and a hog takes `hog`. One hog must fit and
+/// two must not, which puts the floor in a window:
+///
+/// ```text
+/// available - 2*hog  <  floor  <=  available - hog
+/// ```
+///
+/// The floor is set half way up that window. Half way is not a detail: the
+/// daemon charges a running lease the memory it has *promised* but not yet
+/// taken, and a hog that is halfway through faulting its pages in is owed
+/// the whole reservation. The two ends of the window are therefore the two
+/// moments the answer could change, and half way is as far from both as the
+/// window allows.
+fn floor_for_one_hog(available: u64, hog_bytes: u64) -> u64 {
+    let upper = available.saturating_sub(hog_bytes);
+    let lower = available.saturating_sub(2 * hog_bytes);
+    lower + (upper - lower) / 2
+}
+
+/// Two daemons in the same test binary must never share a socket path or a
+/// state directory.
+///
+/// The tests run in parallel, and the state directory used to be named after
+/// the process id and the daemon's arguments alone — so every test that
+/// started a daemon with `--floor 1G` landed on the *same* socket, the same
+/// lease locks, the same history file and the same ledger. One test's daemon
+/// answered another's status request, and one test's `Drop` deleted the
+/// directory another test was still using.
+#[test]
+fn two_daemons_never_share_a_socket_or_a_state_directory() {
+    let _serial = serial_gate();
+    let first = DaemonUnderTest::start_named("isolation", &["--floor", "1G"]);
+    let second = DaemonUnderTest::start_named("isolation", &["--floor", "1G"]);
+
+    assert_ne!(
+        first.socket, second.socket,
+        "the two daemons were given the same socket path"
+    );
+    assert_ne!(
+        first.state_dir, second.state_dir,
+        "the two daemons were given the same state directory"
+    );
+
+    // And both of them answer, for themselves.
+    assert!(
+        first.status()["leases"].is_array(),
+        "the first daemon does not answer"
+    );
+    assert!(
+        second.status()["leases"].is_array(),
+        "the second daemon does not answer"
+    );
+}
+
+/// A daemon started for a socket of its own must keep its state beside that
+/// socket.
+///
+/// The CLI starts a daemon when it cannot reach one. It used to start it
+/// with the socket and nothing else, so the daemon fell back to the
+/// *default* state directory — the box's real one — and wrote its history,
+/// its ledger and its log there. A test's daemon was therefore writing into
+/// the box's own record, and a test's `busy` lease ended up in the learned
+/// peaks that the cost model reads.
+#[test]
+fn a_daemon_started_for_a_socket_keeps_its_state_beside_the_socket() {
+    let _serial = serial_gate();
+    let dir = std::env::temp_dir().join(format!(
+        "thor-admit-statedir-{}-{}",
+        std::process::id(),
+        DAEMON_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("sock");
+    // The default state directory, moved out of the way so the test can see
+    // whether the daemon falls back to it.
+    let state_home = dir.join("xdg");
+
+    // The client cannot reach a daemon, so it starts one.
+    let output = Command::new(BIN)
+        .env("XDG_STATE_HOME", &state_home)
+        .arg("run")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--peak")
+        .arg("1G")
+        .arg("--label")
+        .arg("state.dir.probe")
+        .arg("--")
+        .arg("true")
+        .output()
+        .expect("the client runs");
+    assert!(
+        output.status.success(),
+        "the lease failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The daemon the client started kept its state beside its socket: the
+    // lease's peak is written there when the lease ends.
+    let history = dir.join("peaks.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && !history.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        history.exists(),
+        "the daemon did not keep its history beside its socket; the directory holds {:?}",
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>()
+    );
+
+    // And it did not touch the default state directory.
+    assert!(
+        !state_home.join("thor-admit").exists(),
+        "the daemon wrote into the default state directory"
+    );
+
+    // Stop the daemon the client started, and take the directory away.
+    let _ = Command::new(BIN)
+        .arg("stop")
+        .arg("--socket")
+        .arg(&socket)
+        .output();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second daemon must not take a socket that is already spoken for.
+///
+/// The daemon's front door is its socket, and two daemons on one socket
+/// would be two admission controllers with two views of the box — exactly
+/// the thing this crate exists to prevent. The daemon therefore holds an
+/// exclusive lock on the socket's lock file for as long as it runs, and a
+/// second daemon refuses to start while that lock is held, whether or not
+/// the socket still answers.
+#[test]
+fn a_second_daemon_does_not_take_a_socket_that_is_already_spoken_for() {
+    let _serial = serial_gate();
+    let dir = std::env::temp_dir().join(format!(
+        "thor-admit-lock-{}-{}",
+        std::process::id(),
+        DAEMON_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("sock");
+
+    // Take the lock the way a live daemon would. The socket itself is left
+    // with nobody listening: this is what a daemon whose acceptor has died
+    // leaves behind, and the second daemon must not take it over.
+    use std::os::unix::io::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(dir.join("sock.lock"))
+        .unwrap();
+    let held = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(held, 0, "the test could not take the lock");
+
+    let mut output = Command::new(BIN)
+        .arg("daemon")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(&dir)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the daemon starts");
+    // The daemon must *stop*. A daemon that takes the socket and keeps
+    // running would never end this wait, so the wait has its own deadline
+    // and the child is killed if it overruns.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut finished = None;
+    loop {
+        match output.try_wait() {
+            Ok(Some(status)) => {
+                finished = Some(status);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let Some(status) = finished else {
+        let _ = output.kill();
+        let _ = output.wait();
+        panic!("the second daemon took a socket that was already spoken for, and did not stop");
+    };
+    let mut errors = String::new();
+    if let Some(mut stderr) = output.stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut errors);
+    }
+    assert!(
+        !status.success(),
+        "the second daemon started on a socket that was already spoken for"
+    );
+    assert!(
+        errors.contains("already running") || errors.contains("lock"),
+        "the refusal was not explained: {errors}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stale socket — one whose daemon is gone — must not keep the box from
+/// starting a daemon.
+#[test]
+fn a_stale_socket_does_not_keep_a_daemon_from_starting() {
+    let _serial = serial_gate();
+    let dir = std::env::temp_dir().join(format!(
+        "thor-admit-stale-{}-{}",
+        std::process::id(),
+        DAEMON_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("sock");
+    // A socket with nobody listening: bind it, then let the listener go.
+    {
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        drop(listener);
+    }
+    assert!(socket.exists(), "the stale socket is there");
+
+    let daemon = DaemonUnderTest::start_named("stale-socket", &[]);
+    assert!(
+        daemon.status()["leases"].is_array(),
+        "the daemon did not come up over the stale socket"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn three_thirty_gigabyte_hogs_are_serialised() {
+    let _serial = serial_gate();
+    // The brief's memory cap is checked first, so an over-large hog is
+    // refused even when the test is about to skip.
+    let hog_gb = hog_gb();
+    let _lock = match Gate::take() {
+        Gate::Skip => {
+            eprintln!("skipping: another seat holds the box's heavy lock");
+            return;
+        }
+        Gate::Run(file) => file,
+    };
+    let hog_bytes = hog_gb * GIB;
+    // The test needs a window wide enough to be a real test: the floor sits
+    // half way between "one hog fits" and "two do not", so the window is
+    // half the hog. Below eight gibibytes the window is too narrow to say
+    // anything, and the box is too busy for the brief's scale anyway.
+    if hog_gb < 8 {
+        eprintln!(
+            "skipping: the box has only {} MiB free, so a {hog_gb} GiB hog would leave a \
+             window too narrow to test; the box is busy",
+            mem_available() / (1024 * 1024)
+        );
+        return;
+    }
+    // The box's own state, measured now, so the numbers in the failure
+    // message say what the box was doing.
+    let available_at_start = mem_available();
+    // A floor half way up the window lets one hog run and refuses the
+    // second: the daemon charges the running hog's reservation, so the
+    // second hog is refused while the first is still growing.
+    let floor = floor_for_one_hog(available_at_start, hog_bytes);
+    let daemon = DaemonUnderTest::start_named("three-thirty-gib-hogs", &[
+        "--floor",
+        &format!("{}", floor),
+    ]);
+
+    let mut hogs = Vec::new();
+    for index in 0..3 {
+        hogs.push(leased(
+            &daemon,
+            &format!("hog{index}"),
+            &format!("{hog_gb}G"),
+            &[HOG, "--bytes", &format!("{hog_gb}G"), "--hold", "4"],
+        ));
+    }
+
+    // Watch the box while they run.
+    let mut max_active = 0usize;
+    let mut min_available = u64::MAX;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let status = daemon.status();
+        let active = status["leases"].as_array().map(|a| a.len()).unwrap_or(0);
+        max_active = max_active.max(active);
+        min_available = min_available.min(mem_available());
+        let mut running = 0;
+        for child in hogs.iter_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                running += 1;
+            }
+        }
+        if running == 0 && active == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut finished = Vec::new();
+    for mut hog in hogs {
+        let _ = hog.wait();
+        finished.push(output_of(&mut hog));
+    }
+
+    assert_eq!(
+        max_active, 1,
+        "only one {hog_gb} GiB hog may run at a time; the log was:\n{}",
+        daemon.log()
+    );
+    // One hog at a time: the box never came near empty. The measure is
+    // relative — the box's own free memory at the start of the test — so
+    // the answer does not depend on how busy the box was when the test ran.
+    // A hog of its own size may be taken; the margin is everything else
+    // that was running.
+    let allowed = available_at_start
+        .saturating_sub(hog_bytes)
+        .saturating_sub(4 * GIB);
+    assert!(
+        min_available >= allowed,
+        "the box fell to {} MiB free, which is below the {} MiB it was allowed to fall to \
+         (it started at {} MiB free with a {hog_gb} GiB hog)",
+        min_available / (1024 * 1024),
+        allowed / (1024 * 1024),
+        available_at_start / (1024 * 1024),
+    );
+    for text in &finished {
+        assert!(
+            text.contains("hog: done"),
+            "a hog did not finish:\n{text}"
+        );
+    }
+    eprintln!(
+        "serialisation: {hog_gb} GiB hogs, floor {}, at most {max_active} at a time, \
+         the box went from {} MiB free to {} MiB free",
+        floor,
+        available_at_start / (1024 * 1024),
+        min_available / (1024 * 1024)
+    );
+    for line in daemon.log().lines() {
+        if line.contains("\"lease.granted\"") || line.contains("\"lease.released\"") {
+            eprintln!("  {line}");
+        }
+    }
+}
+
+#[test]
+fn the_watchdog_stops_a_runaway_before_the_kernel_oom_does() {
+    let _serial = serial_gate();
+    // The brief's memory cap is checked first, so an over-large hog is
+    // refused even when the test is about to skip.
+    let hog_gb = hog_gb();
+    let _lock = match Gate::take() {
+        Gate::Skip => {
+            eprintln!("skipping: another seat holds the box's heavy lock");
+            return;
+        }
+        Gate::Run(file) => file,
+    };
+    // The emergency floor is placed relative to the hog, not at a fixed
+    // number of gibibytes. The real floor is 8 GiB, and driving the box to
+    // 8 GiB free would need a hundred gibibytes of allocation, which is not
+    // safe on a box that is also running a seat's work. The floor here is
+    // (available - hog + 2 GiB), so the same rule fires once the runaway
+    // has taken all but two gibibytes of its memory — and it fires with the
+    // whole box still free, because the hog was sized to leave a margin.
+    //
+    // The two gibibytes of slack matter twice over: the box's other work may
+    // free memory while the hog is growing (which would move the crossing
+    // point), and the daemon reads the hog's resident set only once a
+    // second, so the watchdog has to find it already large.
+    let hog_bytes = hog_gb * GIB;
+    let available_at_start = mem_available();
+    let emergency = available_at_start
+        .saturating_sub(hog_bytes)
+        .saturating_add(2 * GIB)
+        .max(GIB);
+    let daemon = DaemonUnderTest::start_named("watchdog-on-the-real-box", &[
+        "--emergency-floor",
+        &format!("{emergency}"),
+        "--min-victim-rss",
+        "2G",
+    ]);
+
+    let oom_before = oom_kills();
+    let mut hog = leased(
+        &daemon,
+        "runaway",
+        &format!("{hog_gb}G"),
+        &[HOG, "--bytes", &format!("{hog_gb}G"), "--hold", "60"],
+    );
+
+    // Wait for the watchdog to act.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut terminated_at_available = None;
+    let mut min_available = u64::MAX;
+    while Instant::now() < deadline {
+        let available = mem_available();
+        min_available = min_available.min(available);
+        // The event carries the free memory at the moment of the termination.
+        for line in daemon.log().lines() {
+            if !line.contains("\"watchdog.terminated\"") {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(line) {
+                terminated_at_available = event["mem_available_bytes"].as_u64();
+            }
+            break;
+        }
+        if terminated_at_available.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let Some(available_at_stop) = terminated_at_available else {
+        let _ = hog.kill();
+        let _ = hog.wait();
+        panic!("the watchdog did not terminate the hog; the log was:\n{}", daemon.log());
+    };
+
+    // The whole point: the box was acted on while there was still a lot of
+    // memory free — long before the kernel's OOM killer would have run.
+    assert!(
+        available_at_stop > 2 * GIB,
+        "the hog was terminated with only {} MiB free, which is inside the OOM zone",
+        available_at_stop / (1024 * 1024)
+    );
+    assert_eq!(
+        oom_kills(),
+        oom_before,
+        "the kernel's OOM killer fired; the watchdog was too late"
+    );
+
+    // The hog must actually die: the watchdog terminated it (SIGTERM, not a
+    // stop — a stopped process keeps its memory, which on this box buys
+    // nothing), so the client reaps it, releases the lease and exits.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut died = false;
+    while Instant::now() < deadline {
+        if hog.try_wait().ok().flatten().is_some() {
+            died = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        died,
+        "the runaway was terminated but never died; the log was:\n{}",
+        daemon.log()
+    );
+    // And the memory it held is booked back: the lease is released only
+    // after the client reaped the process, so the daemon's picture and the
+    // kernel's agree again.
+    assert!(
+        wait_until(20, || daemon.status()["leases"]
+            .as_array()
+            .map(|leases| leases.is_empty())
+            .unwrap_or(false)),
+        "the terminated lease was not released; the log was:\n{}",
+        daemon.log()
+    );
+    eprintln!(
+        "watchdog: the runaway was terminated with {} MiB free (the emergency floor was \
+         {} MiB) and died, with the kernel's OOM killer firing {} times; the box's \
+         lowest reading was {} MiB",
+        available_at_stop / (1024 * 1024),
+        emergency / (1024 * 1024),
+        oom_kills() - oom_before,
+        min_available / (1024 * 1024),
+    );
+
+    let _ = hog.kill();
+    let _ = hog.wait();
+}
+
+/// The brief's line: the watchdog must stop the runaway hog while the box
+/// still has more than 2 GiB free — long before the kernel's OOM killer is
+/// anywhere near.
+///
+/// Driving the **real** box to 2 GiB free would take about 100 GiB of
+/// allocation. The brief caps a test's memory at 60 GiB, and the box is
+/// also running a seat's work, so the memory **curve** is scripted here:
+/// the daemon, the hog, the SIGTERM and the timing are all real; only the
+/// number the daemon reads is written by the test.
+///
+/// The watchdog terminates (never stops: the box has no swap, so a stopped
+/// process keeps its memory and the emergency gets worse while it waits).
+#[test]
+fn the_watchdog_stops_a_runaway_before_the_memory_runs_out() {
+    let _serial = serial_gate();
+    let total = 122 * GIB;
+    // The daemon's own default emergency floor: the brief's 8 GiB.
+    let floor = 8 * GIB;
+    let scratch =
+        std::env::temp_dir().join(format!("thor-admit-lowwater-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let meminfo = scratch.join("meminfo");
+    write_meminfo(&meminfo, total, 100 * GIB);
+
+    let daemon = DaemonUnderTest::start_named("watchdog-on-a-scripted-curve", &["--meminfo", meminfo.to_str().unwrap()]);
+    let oom_before = oom_kills();
+
+    // A hog big enough to be a valid victim (the watchdog will not touch a
+    // lease under 2 GiB) and no bigger than it needs to be.
+    let mut hog = leased(&daemon, "runaway", "4G", &[HOG, "--bytes", "4G", "--hold", "120"]);
+
+    // Wait until the hog is really using memory, so the watchdog has
+    // something to find.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut hog_rss = 0u64;
+    while Instant::now() < deadline {
+        let status = daemon.status();
+        if let Some(lease) = status["leases"].as_array().and_then(|leases| leases.first()) {
+            hog_rss = lease["current_rss_bytes"].as_u64().unwrap_or(0);
+            if hog_rss >= 2 * GIB {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        hog_rss >= 2 * GIB,
+        "the hog never grew to be a victim ({hog_rss} bytes); the status was {}",
+        daemon.status()
+    );
+
+    // The curve. First the box loses a lot of memory at once — the shape of
+    // the 13:22 OOM — and then it keeps sliding down, a quarter of a
+    // gibibyte a step, through the emergency floor and on past the 2 GiB
+    // line the brief names.
+    let steps = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
+    let writer = {
+        let meminfo = meminfo.clone();
+        let steps = Arc::clone(&steps);
+        std::thread::spawn(move || {
+            write_meminfo(&meminfo, total, 12 * GIB);
+            steps.lock().unwrap().push((12 * GIB, Instant::now()));
+            let mut available = 12 * GIB;
+            while available > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+                available = available.saturating_sub(256 * 1024 * 1024);
+                write_meminfo(&meminfo, total, available);
+                steps.lock().unwrap().push((available, Instant::now()));
+            }
+        })
+    };
+
+    // Wait for the watchdog to act.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stopped_at = None;
+    let mut observed_at = None;
+    while Instant::now() < deadline {
+        for line in daemon.log().lines() {
+            if !line.contains("\"watchdog.terminated\"") {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(line) {
+                stopped_at = event["mem_available_bytes"].as_u64();
+            }
+            break;
+        }
+        if stopped_at.is_some() {
+            observed_at = Some(Instant::now());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(available_at_stop) = stopped_at else {
+        let _ = hog.kill();
+        let _ = hog.wait();
+        panic!("the watchdog did not terminate the hog; the log was:\n{}", daemon.log());
+    };
+
+    // Let the curve finish: it has to reach the danger zone *after* the
+    // stop, or the test would only prove that the line was never crossed.
+    let _ = writer.join();
+    let curve = steps.lock().unwrap().clone();
+    let lowest = curve.last().map(|(available, _)| *available).unwrap_or(0);
+
+    // The brief's line: the hog was terminated while there was still more
+    // than 2 GiB free.
+    assert!(
+        available_at_stop > 2 * GIB,
+        "the hog was terminated with only {} MiB free, which is inside the OOM zone",
+        available_at_stop / (1024 * 1024)
+    );
+    // It acted because the box was short, and it acted at once: the daemon
+    // samples every 250 ms and the curve moves 256 MiB every 50 ms, so the
+    // number it reads can be up to 1.25 GiB below the floor. It must not be
+    // far below that, or the daemon would be acting late.
+    assert!(
+        available_at_stop <= floor && floor - available_at_stop <= 2 * GIB,
+        "the watchdog acted at {} MiB free, which is not the {} MiB floor",
+        available_at_stop / (1024 * 1024),
+        floor / (1024 * 1024)
+    );
+    // The curve really did go past the 2 GiB line, and it did so after the
+    // termination: the daemon acted before the box was in trouble.
+    assert!(
+        lowest <= 2 * GIB,
+        "the curve only reached {} MiB free, so the danger zone was never reached",
+        lowest / (1024 * 1024)
+    );
+
+    // The hog must actually die: a termination is not a stop. The client
+    // reaps the SIGTERM'd process, releases the lease and exits.
+    let mut hog_pid = 0i64;
+    {
+        let status = daemon.status();
+        if let Some(lease) = status["leases"].as_array().and_then(|leases| leases.first()) {
+            hog_pid = lease["pgid"].as_i64().unwrap_or(0);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut died = false;
+    while Instant::now() < deadline {
+        if hog.try_wait().ok().flatten().is_some() {
+            died = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        died,
+        "the runaway was terminated but never died; the log was:\n{}",
+        daemon.log()
+    );
+    assert_eq!(
+        oom_kills(),
+        oom_before,
+        "the kernel's OOM killer fired; the watchdog was too late"
+    );
+
+    // And nothing is left behind. A hog that was terminated and never died
+    // would sit on the box holding its memory with nobody watching it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && hog_pid > 0 && Path::new(&format!("/proc/{hog_pid}")).exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if hog_pid > 0 && Path::new(&format!("/proc/{hog_pid}")).exists() {
+        // Clean up before failing: the box must not keep a frozen hog.
+        unsafe {
+            libc::kill(-(hog_pid as i32), libc::SIGCONT);
+            libc::kill(-(hog_pid as i32), libc::SIGTERM);
+        }
+        panic!("the hog {hog_pid} was still there after the watchdog terminated it");
+    }
+    // And the daemon let go of the reservation only after the process was
+    // reaped: the memory is back when the process is, not before.
+    assert!(
+        wait_until(20, || daemon.status()["leases"]
+            .as_array()
+            .map(|leases| leases.is_empty())
+            .unwrap_or(false)),
+        "the terminated lease was never released; the log was:\n{}",
+        daemon.log()
+    );
+
+    // How fast: the curve crossed the floor, and the daemon acted after it.
+    // The number is an upper bound — the log is polled every 20 ms.
+    let crossed = curve
+        .iter()
+        .find(|(available, _)| *available < floor)
+        .map(|(_, at)| *at);
+    let latency = match (crossed, observed_at) {
+        (Some(crossed), Some(observed)) => observed.saturating_duration_since(crossed),
+        _ => Duration::ZERO,
+    };
+    eprintln!(
+        "low water: the hog was terminated with {} MiB free (the floor was {} MiB) and the \
+         curve went on down to {} MiB; the daemon acted within {} ms of the floor being \
+         crossed, and the kernel's OOM killer fired {} times",
+        available_at_stop / (1024 * 1024),
+        floor / (1024 * 1024),
+        lowest / (1024 * 1024),
+        latency.as_millis(),
+        oom_kills() - oom_before,
+    );
+
+    let _ = hog.kill();
+    let _ = hog.wait();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn a_dead_client_cannot_leak_a_lease() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("dead-client", &["--floor", "1G"]);
+
+    let mut client = leased(&daemon, "ghost", "1G", &["sleep", "120"]);
+
+    // Wait for the lease to be real.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let status = daemon.status();
+        if status["leases"].as_array().map(|a| a.len()).unwrap_or(0) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        daemon.status()["leases"].as_array().unwrap().len(),
+        1,
+        "the lease never started"
+    );
+
+    // Kill the client outright: no release message, no goodbye.
+    let _ = client.kill();
+    let _ = client.wait();
+
+    // The kernel drops the client's lock, so the daemon must give the
+    // memory back without being told.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let status = daemon.status();
+        if status["leases"].as_array().map(|a| a.len()).unwrap_or(0) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        daemon.status()["leases"].as_array().unwrap().len(),
+        0,
+        "the lease leaked after the client died"
+    );
+    assert!(
+        daemon.log().contains("lease.client_gone"),
+        "the daemon did not notice the client was gone"
+    );
+}
+
+/// The lease-holder helper: a client whose silence is up to the test.
+fn lease_holder(mode: &str, daemon: &DaemonUnderTest, label: &str, seconds: f64) -> Child {
+    Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lease_holder.py"))
+        .arg(mode)
+        .arg(&daemon.socket)
+        .arg(label)
+        .arg(seconds.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the lease holder starts")
+}
+
+/// A client that holds its lease and never says another word is stuck, and
+/// a stuck client's lock never drops: the reservation would be charged
+/// forever. The heartbeat is the other half of the truth — the lock says
+/// the client is not dead, the heartbeat says it is not stuck — and the
+/// daemon gives a silent client a grace period before it acts (Hy4's
+/// fourth failure mode).
+#[test]
+fn a_silent_client_loses_its_lease() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("silent-client", &[
+        "--floor",
+        "1G",
+        "--heartbeat-grace-secs",
+        "2",
+    ]);
+
+    let mut holder = lease_holder("silent", &daemon, "stuck.holder", 60.0);
+    let held = wait_until(15, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| !leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(held, "the holder never took the lease: {}", daemon.log());
+
+    // It is silent for far longer than the grace period.
+    let gone = wait_until(20, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(
+        gone,
+        "the silent client kept its lease; the log was:\n{}",
+        daemon.log()
+    );
+    assert!(
+        daemon.log().contains("lease.stale_client"),
+        "the daemon never named the silence: {}",
+        daemon.log()
+    );
+    // And the stuck client itself was asked to leave: its exit drops the
+    // lock, which is what actually released the lease.
+    assert!(
+        daemon.log().contains("lease.stale_client_signalled"),
+        "the stuck client was never signalled: {}",
+        daemon.log()
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+/// A lock can outlive its client: the file descriptor is inherited by a
+/// child, the client exits, and the lock is held with nobody left to
+/// release it. The daemon must not charge that reservation forever — and it
+/// tells this case from a stuck client by the client's own pid, which the
+/// socket's credentials put beyond argument.
+#[test]
+fn an_orphaned_lock_cannot_hold_a_reservation_forever() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("orphaned-lock", &[
+        "--floor",
+        "1G",
+        "--heartbeat-grace-secs",
+        "2",
+    ]);
+
+    let mut holder = lease_holder("orphan", &daemon, "orphan.holder", 60.0);
+    let held = wait_until(15, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| !leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(held, "the holder never took the lease: {}", daemon.log());
+    // The holder has already exited; only the inherited descriptor remains.
+    let _ = holder.wait();
+
+    let gone = wait_until(20, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(
+        gone,
+        "an orphaned lock kept its reservation; the log was:\n{}",
+        daemon.log()
+    );
+    assert!(
+        daemon.log().contains("lease.force_released"),
+        "the daemon never took the orphaned lease back: {}",
+        daemon.log()
+    );
+}
+
+/// A client that heartbeats keeps its lease, however long it holds it.
+#[test]
+fn a_heartbeating_client_keeps_its_lease() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("heartbeat-client", &[
+        "--floor",
+        "1G",
+        "--heartbeat-grace-secs",
+        "2",
+    ]);
+
+    // Ten seconds of holding with heartbeats every half-second: five times
+    // the grace period, which a silent client does not survive.
+    let mut holder = lease_holder("heartbeat", &daemon, "healthy.holder", 10.0);
+    let held = wait_until(15, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| !leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(held, "the holder never took the lease: {}", daemon.log());
+
+    std::thread::sleep(Duration::from_secs(8));
+    let status = daemon.status();
+    assert_eq!(
+        status["leases"].as_array().map(|l| l.len()).unwrap_or(0),
+        1,
+        "the heartbeating client lost its lease; the log was:\n{}",
+        daemon.log()
+    );
+    assert!(
+        !daemon.log().contains("lease.stale_client"),
+        "the daemon called a heartbeating client silent: {}",
+        daemon.log()
+    );
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+/// A model is loaded once per box, not once per seat (round 8, item 3: the
+/// 22:09 incident had two d1-2B llama-servers running because two seats
+/// each started one). The second seat that asks gets the first's port and
+/// runs nothing; when the first goes away, the server goes with it and the
+/// next ask starts a fresh one.
+#[test]
+fn a_model_is_loaded_once_per_box() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("serve-once", &["--floor", "1G"]);
+    // A port nobody is using.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let serve_args: Vec<String> = vec![
+        "serve".to_string(),
+        "test-model".to_string(),
+        "--socket".to_string(),
+        daemon.socket.display().to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--peak".to_string(),
+        "1G".to_string(),
+        "--".to_string(),
+        "python3".to_string(),
+        "-m".to_string(),
+        "http.server".to_string(),
+        port.to_string(),
+    ];
+
+    // The first seat starts the "model server" and stays in front of it.
+    // The port answering is not enough to proceed on — the registry entry
+    // is what the second seat reads, and the serve watching the port writes
+    // that a moment after it first answers — so this waits for both.
+    let registered = || {
+        thor_admit::serve::port_answers(port)
+            && std::fs::read_to_string(daemon.state_dir.join("servers.json"))
+                .map(|text| text.contains("\"model\":\"test-model\""))
+                .unwrap_or(false)
+    };
+    let mut first = Command::new(BIN)
+        .args(&serve_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the first serve starts");
+    let came_up = wait_until(20, registered);
+    assert!(
+        came_up,
+        "the model server never answered or was never registered; the log was:\n{}",
+        daemon.log()
+    );
+
+    // The second seat asks for the same model: it gets the port, exits
+    // clean, and starts nothing of its own.
+    let second = Command::new(BIN)
+        .args(&serve_args)
+        .output()
+        .expect("the second serve runs");
+    assert!(
+        second.status.success(),
+        "the second serve failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let answered = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        answered.contains("is served on port"),
+        "the second serve did not return the port: {answered}"
+    );
+    // One model, one entry, one server.
+    let registry = std::fs::read_to_string(daemon.state_dir.join("servers.json"))
+        .unwrap_or_default();
+    let entries = registry
+        .lines()
+        .filter(|line| line.contains("\"model\":\"test-model\""))
+        .count();
+    assert_eq!(entries, 1, "the registry has {entries} entries:\n{registry}");
+
+    // The first seat goes away: its server goes with it (the lease cleans
+    // up after the client), the port stops answering, and the next ask
+    // starts a fresh one.
+    let _ = first.kill();
+    let _ = first.wait();
+    let went_away = wait_until(15, || !thor_admit::serve::port_answers(port));
+    assert!(
+        went_away,
+        "the server outlived the seat that started it; the log was:\n{}",
+        daemon.log()
+    );
+
+    let mut third = Command::new(BIN)
+        .args(&serve_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the third serve starts");
+    let back = wait_until(20, || thor_admit::serve::port_answers(port));
+    assert!(back, "a fresh server was never started: {}", daemon.log());
+
+    let _ = third.kill();
+    let _ = third.wait();
+}
+
+#[test]
+fn the_daemon_costs_almost_nothing() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("daemon-overhead", &["--floor", "1G"]);
+    let pid = daemon.child.id();
+
+    // Warm up, then measure over ten seconds of doing nothing.
+    std::thread::sleep(Duration::from_secs(2));
+    let rss_before = rss_of(pid);
+    let cpu_before = cpu_seconds(pid);
+    let wall = Instant::now();
+    std::thread::sleep(Duration::from_secs(10));
+    let rss_after = rss_of(pid);
+    let cpu_after = cpu_seconds(pid);
+    let elapsed = wall.elapsed().as_secs_f64();
+    let cpu_percent = (cpu_after - cpu_before) / elapsed * 100.0;
+
+    assert!(
+        rss_after < 64 * 1024 * 1024,
+        "the daemon holds {} MiB of resident memory, which is more than a few MB",
+        rss_after / (1024 * 1024)
+    );
+    assert!(
+        cpu_percent < 5.0,
+        "the daemon used {cpu_percent:.2}% of a core while doing nothing"
+    );
+    eprintln!(
+        "daemon overhead (idle): {} MiB resident, {cpu_percent:.2}% of one core over {:.0}s",
+        rss_after / (1024 * 1024),
+        elapsed
+    );
+    let _ = rss_before;
+
+    // And with a lease running: the daemon walks /proc every sample to find
+    // the lease's resident set, and asks nvidia-smi what the GPU is doing.
+    let mut busy = leased(&daemon, "busy", "1G", &["sleep", "30"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let cpu_before = cpu_seconds(pid);
+    let wall = Instant::now();
+    std::thread::sleep(Duration::from_secs(10));
+    let cpu_after = cpu_seconds(pid);
+    let elapsed = wall.elapsed().as_secs_f64();
+    let cpu_percent = (cpu_after - cpu_before) / elapsed * 100.0;
+    assert!(
+        cpu_percent < 5.0,
+        "the daemon used {cpu_percent:.2}% of a core while watching a lease"
+    );
+    eprintln!(
+        "daemon overhead (one lease running): {cpu_percent:.2}% of one core over {:.0}s",
+        elapsed
+    );
+    let _ = busy.kill();
+    let _ = busy.wait();
+}
+
+#[test]
+fn a_learned_peak_is_used_by_the_next_run() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("learned-peak", &["--floor", "1G"]);
+
+    // `--peak auto` refuses to guess until the label has three runs, so the
+    // teaching is three runs with an explicit peak.
+    let mut refused = leased(&daemon, "auto-label", "auto", &["true"]);
+    let status = refused.wait().expect("the client finishes");
+    let output = output_of(&mut refused);
+    assert!(!status.success(), "the client should have been refused");
+    assert!(
+        output.contains("no history for the label"),
+        "the refusal was not explained:\n{output}"
+    );
+
+    // With one or two runs the daemon still refuses — a p95 of so few runs
+    // under-reserves a shifted workload — and says so differently.
+    let mut under_taught = leased(&daemon, "auto-label", "2G", &[HOG, "--bytes", "2G", "--hold", "1"]);
+    let _ = under_taught.wait();
+    let _ = output_of(&mut under_taught);
+    let mut still_refused = leased(&daemon, "auto-label", "auto", &["true"]);
+    let _ = still_refused.wait();
+    let output = output_of(&mut still_refused);
+    assert!(
+        output.contains("needs 3") && output.contains("run(s) for the label"),
+        "the too-few-runs refusal was not explained:\n{output}"
+    );
+
+    for _ in 0..2 {
+        let mut run = leased(&daemon, "auto-label", "2G", &[HOG, "--bytes", "2G", "--hold", "1"]);
+        let _ = run.wait();
+        let _ = output_of(&mut run);
+    }
+
+    let history = daemon.history();
+    assert_eq!(history.len(), 3, "the runs were recorded");
+    assert_eq!(history[0]["label"], "auto-label");
+    let measured = history[0]["peak_rss_bytes"].as_u64().unwrap();
+    assert!(
+        measured > GIB,
+        "the peak was {measured} bytes, which is not the 2 GiB the hog took"
+    );
+
+    // The next run with --peak auto must use what was learned.
+    let mut second = leased(&daemon, "auto-label", "auto", &[HOG, "--bytes", "2G", "--hold", "1"]);
+    let output = {
+        let _ = second.wait();
+        output_of(&mut second)
+    };
+    assert!(
+        output.contains("admitted after"),
+        "the automatic peak was not used:\n{output}"
+    );
+    assert!(
+        !output.contains("no history for the label"),
+        "the automatic peak found no history:\n{output}"
+    );
+}
+
+/// The auto peak reserves the larger of the p95 and the last run: a label
+/// whose last run was far heavier than its history must not be reserved at
+/// the p95 of the quiet runs (Hy4's second failure mode).
+#[test]
+fn an_auto_peak_reserves_the_last_run_when_it_outran_the_p95() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("auto-takes-the-last", &["--floor", "1G"]);
+
+    // Three quiet runs, then one heavy one. The p95 of [2, 2, 2, 6] GiB is
+    // about 5.4 GiB; the last run took a measured ~6 GiB.
+    for gigabytes in [2u64, 2, 2, 6] {
+        let mut run = leased(
+            &daemon,
+            "shifting-label",
+            "6G",
+            &[HOG, "--bytes", &format!("{gigabytes}G"), "--hold", "1"],
+        );
+        let _ = run.wait();
+        let _ = output_of(&mut run);
+    }
+
+    let mut last = daemon.history();
+    let last_measured = last
+        .pop()
+        .and_then(|record| record["peak_rss_bytes"].as_u64())
+        .expect("the heavy run was recorded");
+    assert!(last_measured > 5 * GIB, "the heavy run took {last_measured}");
+
+    // The next auto run is reserved at no less than the last run's peak.
+    let mut next = leased(&daemon, "shifting-label", "auto", &[HOG, "--bytes", "2G", "--hold", "1"]);
+    let output = {
+        let _ = next.wait();
+        output_of(&mut next)
+    };
+    assert!(output.contains("admitted after"), "auto was refused:\n{output}");
+    let granted = daemon
+        .log()
+        .lines()
+        .filter(|line| line.contains("\"lease.granted\"") && line.contains("shifting-label"))
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|event| event["peak_bytes"].as_u64())
+        .expect("the auto run was granted");
+    assert!(
+        granted >= last_measured,
+        "the auto run was reserved {granted} bytes, below the last run's \
+         {last_measured} bytes — the p95 alone under-reserved it"
+    );
+}
+
+/// A lease that outruns its reservation is logged, and its measured peak is
+/// written to the history while the lease is still running — not only when
+/// it ends.
+#[test]
+fn an_overrunning_lease_is_logged_and_written_at_once() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("overrun", &["--floor", "1G"]);
+
+    // Reserved 1 GiB; takes 3 GiB.
+    let mut hog = leased(&daemon, "under.reserved", "1G", &[HOG, "--bytes", "3G", "--hold", "8"]);
+
+    let saw_event = wait_until(20, || {
+        daemon
+            .log()
+            .lines()
+            .any(|line| line.contains("\"lease.underreserved\""))
+    });
+    assert!(
+        saw_event,
+        "the over-run was not logged; the log was:\n{}",
+        daemon.log()
+    );
+    // The interim record is in the history while the lease still holds.
+    let interim = wait_until(10, || {
+        daemon
+            .history()
+            .iter()
+            .any(|record| record["peak_source"] == "overrun")
+    });
+    assert!(
+        interim,
+        "the over-running peak was not written while the lease ran; the history was {:?}",
+        daemon.history()
+    );
+
+    let _ = hog.wait();
+    let _ = output_of(&mut hog);
+
+    // And the final record is there too, with the client's own measurement.
+    let history = daemon.history();
+    assert!(
+        history
+            .iter()
+            .any(|record| record["peak_source"] == "rusage"),
+        "the finished lease's peak was not recorded: {history:?}"
+    );
+}
+
+#[test]
+fn the_stop_command_stops_the_daemon() {
+    let _serial = serial_gate();
+    let mut daemon = DaemonUnderTest::start_named("stop-command", &["--floor", "1G"]);
+
+    // The daemon is answering.
+    assert!(
+        daemon.status()["leases"].is_array(),
+        "the daemon did not answer the status request"
+    );
+
+    let output = Command::new(BIN)
+        .arg("stop")
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .output()
+        .expect("the stop command runs");
+    assert!(
+        output.status.success(),
+        "the stop command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // And then it is not.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        if daemon.child.try_wait().ok().flatten().is_some() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone, "the daemon was still running after it was told to stop");
+}
+
+#[test]
+fn a_refused_lease_does_not_run_the_command() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("refused-lease", &["--floor", "1G"]);
+    let marker = daemon.state_dir.join("ran.txt");
+
+    // "--peak auto" for a label with no history is refused.
+    let mut child = leased(
+        &daemon,
+        "never-seen-before",
+        "auto",
+        &["touch", marker.to_str().unwrap_or_default()],
+    );
+    let status = child.wait().expect("the client finishes");
+    assert!(!status.success(), "the client should have failed");
+    let output = output_of(&mut child);
+    assert!(
+        output.contains("no history for the label"),
+        "the refusal was not explained:\n{output}"
+    );
+    assert!(
+        !marker.exists(),
+        "the command ran without a lease — that is the whole point of the admission"
+    );
+}
+
+#[test]
+fn the_queue_is_ordered_by_priority() {
+    let _serial = serial_gate();
+    // The floor and the reservation are derived from a **held-still** view
+    // of the box, so the test says what it means whatever else is running.
+    // The box's free memory moves by twenty-odd gibibytes while a sweep
+    // renders, and the queue's order must not depend on that. The frozen
+    // view is a busy box: a hundred gibibytes free of a hundred and
+    // twenty-two.
+    let total = mem_total();
+    let available = 100 * GIB;
+    let reservation = 40 * GIB;
+    // The floor is placed so that a lease of `reservation` does not fit:
+    // 100 - 40 = 60 GiB is left, and the floor is 80 GiB.
+    let floor = available - reservation / 2;
+    let daemon = frozen_memory_daemon(
+        "queue-by-priority",
+        &["--floor", &floor.to_string(), "--emergency-floor", "1G"],
+        total,
+        available,
+    );
+    let peak = format!("{}G", reservation / GIB);
+
+    // The arrivals are waited for, not slept past: a box under load delays
+    // a client's connect by more than any fixed sleep, and the FIFO half of
+    // the assertion only means something if "low" really arrived first.
+    let queued_labels = |daemon: &DaemonUnderTest| -> Vec<String> {
+        daemon.status()["queue"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item["label"].as_str().unwrap_or("?").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let low = leased_with_priority(&daemon, "low", &peak, 0, &["sleep", "6"]);
+    assert!(
+        wait_until(20, || queued_labels(&daemon).contains(&"low".to_string())),
+        "\"low\" never reached the queue; the status was {}",
+        daemon.status()
+    );
+
+    let normal = leased_with_priority(&daemon, "normal", &peak, 0, &["sleep", "6"]);
+    assert!(
+        wait_until(20, || {
+            let labels = queued_labels(&daemon);
+            labels.contains(&"normal".to_string())
+                && labels.iter().position(|l| l == "low")
+                    < labels.iter().position(|l| l == "normal")
+        }),
+        "\"normal\" never queued behind \"low\"; the status was {}",
+        daemon.status()
+    );
+
+    // A high-priority request must overtake the ones that arrived first.
+    let high = leased_with_priority(&daemon, "high", &peak, 5, &["sleep", "2"]);
+    assert!(
+        wait_until(20, || queued_labels(&daemon).len() == 3),
+        "the three requests were never all waiting; the status was {}",
+        daemon.status()
+    );
+
+    let queue = queued_labels(&daemon);
+    assert!(
+        !queue.is_empty(),
+        "nothing was queued; the status was {}",
+        daemon.status()
+    );
+    assert_eq!(
+        queue.first().map(String::as_str),
+        Some("high"),
+        "the queue is {queue:?}, and the high-priority request is not first"
+    );
+    // Two requests of the same priority keep the order they arrived in:
+    // "low" asked first, so it is in front of "normal".
+    assert_eq!(
+        queue.get(1).map(String::as_str),
+        Some("low"),
+        "the queue is {queue:?}; the earlier request should be in front of the later one"
+    );
+    assert_eq!(
+        queue.get(2).map(String::as_str),
+        Some("normal"),
+        "the queue is {queue:?}"
+    );
+
+    for mut child in [low, normal, high] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// The GPU's own allocation pool is a second budget, beside MemAvailable.
+///
+/// `MemAvailable` is the kernel's estimate of reclaimable memory, and it
+/// cannot say how full or how fragmented the *non-reclaimable* pool is —
+/// `cudaMalloc` blocks and pinned host memory stay put. `tegrastats`' `lfb`
+/// (the free blocks of the allocation pool) can. When the pool is thin a
+/// lease waits even though MemAvailable is generous: that is Hy4's third
+/// failure mode, a workload OOM-ing on `cudaMalloc` while the daemon said
+/// there was room.
+///
+/// The pool here is driven by a fake `tegrastats` (the
+/// `--tegrastats-command` seam, like `--meminfo`), so the test allocates
+/// nothing and touches no GPU.
+#[test]
+fn a_lease_waits_when_the_gpus_own_pool_is_thin() {
+    let _serial = serial_gate();
+    let reserved = DaemonUnderTest::reserve("gpu-pool", &[]);
+    let state_dir = reserved.state_dir.clone();
+    // The pool the fake reports: the number of 4 MiB blocks free.
+    let pool = state_dir.join("lfb");
+    std::fs::write(&pool, "2\n").unwrap(); // 8 MiB free of the allocation pool
+    let script = state_dir.join("fake-tegrastats.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile :; do\n  n=$(cat {})\n  printf '10-31-2026 23:00:00 RAM \
+             40000/125749MB (lfb %sx4MB) VDD_GPU 3000mW/3000mW/3000mW\\n' \"$n\"\n  \
+             sleep 1\ndone\n",
+            pool.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+    let mut extra = vec![
+        "--floor".to_string(),
+        "1G".to_string(),
+        "--gpu-probe".to_string(),
+        "tegrastats".to_string(),
+        "--gpu-floor".to_string(),
+        "1G".to_string(),
+        "--tegrastats-command".to_string(),
+        script.display().to_string(),
+    ];
+    extra.extend(reserved.extra.clone());
+    let daemon = DaemonUnderTest::start(Reserved {
+        state_dir,
+        extra,
+    });
+
+    // The daemon must *see* the thin pool before the lease asks: the fake
+    // tegrastats is a child that takes a moment to print its first line,
+    // and a grant that lands before the first sample would be ruled on by
+    // the memory rule alone — the very thing this test is not about.
+    let pool_seen = wait_until(15, || {
+        daemon.status()["gpu_largest_free_block_bytes"].as_u64() == Some(8 * 1024 * 1024)
+    });
+    assert!(
+        pool_seen,
+        "the daemon never saw the scripted pool; the status was {}",
+        daemon.status()
+    );
+
+    // MemAvailable is the box's real, generous number; the pool is 8 MiB.
+    // The lease fits the memory rule and still waits.
+    let mut waiter = leased(&daemon, "gpu.thirsty", "1G", &["sleep", "60"]);
+    let held = wait_until(15, || {
+        daemon.log().contains("lease.waiting_for_gpu_memory")
+    });
+    assert!(
+        held,
+        "the daemon did not say the lease was waiting for the GPU's pool; \
+         the log was:\n{}",
+        daemon.log()
+    );
+    assert_eq!(
+        daemon.status()["queue"]
+            .as_array()
+            .map(|queue| queue.len())
+            .unwrap_or(0),
+        1,
+        "the lease should be waiting, not running; the status was {}",
+        daemon.status()
+    );
+
+    // The pool recovers (whatever held it let go): the lease is admitted.
+    std::fs::write(&pool, "1024\n").unwrap(); // 4 GiB free
+    let admitted = wait_until(20, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| !leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(
+        admitted,
+        "the lease was not admitted once the pool recovered; the log was:\n{}",
+        daemon.log()
+    );
+    // And the status shows the pool beside the memory, which is where the
+    // rule's numbers live.
+    let status = daemon.status();
+    assert_eq!(
+        status["gpu_largest_free_block_bytes"].as_u64(),
+        Some(1024 * 4 * 1024 * 1024),
+        "the status does not show the pool it is ruling on: {status}"
+    );
+
+    let _ = waiter.kill();
+    let _ = waiter.wait();
+}
+
+/// The daemon must never signal the box's own services.
+#[test]
+fn the_watchdog_leaves_small_leases_alone() {
+    let _serial = serial_gate();
+    // The emergency floor is above the box's free memory, so the watchdog is
+    // armed from the first sample.
+    let daemon = DaemonUnderTest::start_named("watchdog-small-leases", &[
+        "--floor",
+        "1G",
+        "--emergency-floor",
+        "200G",
+        "--min-victim-rss",
+        "2G",
+    ]);
+
+    let mut small = leased(&daemon, "small", "1G", &["sleep", "8"]);
+    std::thread::sleep(Duration::from_secs(3));
+
+    let status = daemon.status();
+    let leases = status["leases"].as_array().cloned().unwrap_or_default();
+    assert_eq!(leases.len(), 1, "the small lease is still running");
+    let small_pid = leases[0]["pid"].as_i64().unwrap_or(0) as i32;
+    let state = std::fs::read_to_string(format!("/proc/{small_pid}/stat")).unwrap_or_default();
+    let close = state.rfind(')').unwrap_or(0);
+    let code = state[close + 1..].split_whitespace().next().unwrap_or("");
+    assert_eq!(
+        code, "S",
+        "the small lease's process is {code:?} rather than peacefully sleeping"
+    );
+    assert!(
+        !daemon.log().contains("watchdog.terminated"),
+        "the watchdog acted on a small lease"
+    );
+
+    let _ = small.kill();
+    let _ = small.wait();
+}
+
+// ---------------------------------------------------------------------------
+// The presence queue: the work the box does when it has room.
+// ---------------------------------------------------------------------------
+
+/// Register a job in the presence queue and return its id.
+fn presence_add(daemon: &DaemonUnderTest, tier: &str, peak: &str, label: &str, command: &[&str]) -> u64 {
+    let output = Command::new(BIN)
+        .arg("presence")
+        .arg("add")
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .arg("--tier")
+        .arg(tier)
+        .arg("--peak")
+        .arg(peak)
+        .arg("--label")
+        .arg(label)
+        .arg("--")
+        .args(command)
+        .output()
+        .expect("the presence add runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    // "thor-admit: registered #1 \"label\" as study"
+    let id = text
+        .split('#')
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("cannot read the job id out of {text:?}"));
+    id
+}
+
+/// The presence queue, as the status shows it.
+fn presence_jobs(daemon: &DaemonUnderTest) -> Vec<Value> {
+    daemon.status()["presence"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The ledger, as the CLI shows it.
+fn ledger(daemon: &DaemonUnderTest) -> Vec<Value> {
+    let output = Command::new(BIN)
+        .arg("ledger")
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .arg("--json")
+        .output()
+        .expect("the ledger runs");
+    let value: Value = serde_json::from_slice(&output.stdout).expect("the ledger is JSON");
+    value["ledger"].as_array().cloned().unwrap_or_default()
+}
+
+/// Wait until the predicate holds, or give up.
+fn wait_until(seconds: u64, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    predicate()
+}
+
+/// The registered work runs when the box has room for it.
+#[test]
+fn a_presence_job_runs_when_the_box_has_room() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("presence-runs", &["--floor", "1G"]);
+    let marker = daemon.state_dir.join("ran");
+    let _ = std::fs::remove_file(&marker);
+
+    let id = presence_add(
+        &daemon,
+        "study",
+        "1G",
+        "presence.test",
+        &["sh", "-c", &format!("sleep 1; touch {}", marker.display())],
+    );
+
+    let ran = wait_until(20, || marker.exists());
+    assert!(ran, "the presence job did not run: {}", daemon.log());
+
+    let jobs = presence_jobs(&daemon);
+    let job = jobs.iter().find(|job| job["id"].as_u64() == Some(id));
+    assert!(job.is_some(), "the job is still registered");
+    let state = job.unwrap()["state"].as_str().unwrap_or("");
+    assert!(
+        state == "done" || state == "running",
+        "the job's state is {state:?}: {}",
+        daemon.log()
+    );
+}
+
+/// Live work takes the memory back from the presence queue.
+#[test]
+fn a_live_lease_preempts_a_presence_job() {
+    let _serial = serial_gate();
+    // The floor is set so that the presence job's reservation is exactly
+    // what stands between the live lease and the box's room: the presence
+    // job promised 4 GiB it has not used, and the live lease needs 2 GiB.
+    //
+    // The view of the box is held still, so the arithmetic is the same
+    // whatever the box is doing while the test runs.
+    let total = mem_total();
+    let available = 100 * GIB;
+    let presence_peak = 4 * GIB;
+    let live_peak = 2 * GIB;
+    let floor = available
+        .saturating_sub(presence_peak)
+        .saturating_sub(live_peak)
+        .saturating_add(GIB);
+    let daemon = frozen_memory_daemon(
+        "presence-preempted",
+        &[
+            "--floor",
+            &floor.to_string(),
+            "--emergency-floor",
+            &available.saturating_sub(GIB).to_string(),
+        ],
+        total,
+        available,
+    );
+
+    // A presence job that reserves memory it does not use yet.
+    let id = presence_add(
+        &daemon,
+        "study",
+        "4G",
+        "presence.test",
+        &["sleep", "120"],
+    );
+    let running = wait_until(30, || {
+        presence_jobs(&daemon)
+            .iter()
+            .any(|job| job["id"].as_u64() == Some(id) && job["state"] == "running")
+    });
+    assert!(running, "the presence job never started: {}", daemon.log());
+
+    // A live lease arrives. It does not fit while the presence job holds
+    // its reservation, so the daemon must take the memory back.
+    let mut live = leased(&daemon, "live.test", "2G", &["sleep", "20"]);
+    let granted = wait_until(30, || {
+        daemon
+            .log()
+            .contains("\"label\":\"live.test\"")
+            && daemon.log().contains("lease.granted")
+    });
+    assert!(granted, "the live lease was never granted: {}", daemon.log());
+
+    let log = daemon.log();
+    let preempted = log.find("presence.preempted").unwrap_or_else(|| {
+        panic!("the presence job was not pre-empted: {log}");
+    });
+    let granted_at = log.find("lease.granted").unwrap_or_else(|| {
+        panic!("the live lease was never granted: {log}");
+    });
+    assert!(
+        preempted < granted_at,
+        "the pre-emption came after the grant: {log}"
+    );
+
+    // The pre-empted job is stopped, and it is resumable, so it goes back
+    // in the queue rather than being lost.
+    let jobs = presence_jobs(&daemon);
+    let job = jobs.iter().find(|job| job["id"].as_u64() == Some(id)).unwrap();
+    assert!(
+        job["preemptions"].as_u64().unwrap_or(0) >= 1,
+        "the job was not counted as pre-empted: {job}"
+    );
+
+    let _ = live.kill();
+    let _ = live.wait();
+}
+
+/// A granted lease that is never held never ran anything, and the ledger
+/// must not invent work for it: the tier's running time stays at zero, and
+/// the window is booked to its own attributed cause instead (Hy4's fifth
+/// failure mode — the ledger showed live.running_s > 0 for a lease whose
+/// command never started).
+#[test]
+fn a_granted_lease_that_never_runs_is_not_booked_as_running() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("granted-not-run", &[
+        "--floor",
+        "1G",
+        "--grant-grace-secs",
+        "3",
+    ]);
+
+    let mut holder = lease_holder("abandon", &daemon, "phantom.live", 60.0);
+    let granted = wait_until(15, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| !leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(granted, "the holder never got its grant: {}", daemon.log());
+
+    // The grant's grace runs out and the daemon takes the lease back.
+    let gone = wait_until(20, || {
+        daemon.status()["leases"]
+            .as_array()
+            .map(|leases| leases.is_empty())
+            .unwrap_or(false)
+    });
+    assert!(
+        gone,
+        "the unclaimed grant was never taken back: {}",
+        daemon.log()
+    );
+    assert!(
+        daemon.log().contains("lease.granted_not_run"),
+        "the daemon never named the phantom lease: {}",
+        daemon.log()
+    );
+
+    // And the ledger tells the truth about the window: nothing ran, and the
+    // idleness has the cause the grant explains.
+    let buckets = ledger(&daemon);
+    let bucket = buckets.last().expect("there is an hour");
+    let live_running = bucket["tiers"]["live"]["running_s"].as_f64().unwrap_or(0.0);
+    assert_eq!(
+        live_running, 0.0,
+        "the ledger booked running time for a lease that never ran: {bucket}"
+    );
+    let reasons = bucket["idle"]["by_reason"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        reasons.contains_key("granted_not_run"),
+        "the grant's window has no cause of its own: {bucket}"
+    );
+    assert_eq!(
+        bucket["idle"]["unattributed_s"].as_f64().unwrap_or(-1.0),
+        0.0,
+        "an explained window was booked as unattributed: {bucket}"
+    );
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+/// The ledger books the box's time to the tiers, and explains its idleness.
+#[test]
+fn the_ledger_books_the_time_by_tier() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("ledger-by-tier", &["--floor", "1G"]);
+
+    // A live lease, and a presence job, running together.
+    let mut live = leased(&daemon, "live.test", "1G", &["sleep", "4"]);
+    let id = presence_add(
+        &daemon,
+        "study",
+        "1G",
+        "presence.test",
+        &["sleep", "4"],
+    );
+    assert!(
+        wait_until(20, || {
+            presence_jobs(&daemon)
+                .iter()
+                .any(|job| job["id"].as_u64() == Some(id) && job["state"] == "running")
+        }),
+        "the presence job never started: {}",
+        daemon.log()
+    );
+    std::thread::sleep(Duration::from_secs(5));
+
+    let buckets = ledger(&daemon);
+    let bucket = buckets.last().expect("there is an hour");
+    let live_s = bucket["tiers"]["live"]["running_s"].as_f64().unwrap_or(0.0);
+    let study_s = bucket["tiers"]["study"]["running_s"].as_f64().unwrap_or(0.0);
+    assert!(live_s > 0.0, "the live tier was not booked: {bucket}");
+    assert!(study_s > 0.0, "the study tier was not booked: {bucket}");
+
+    // The idle time has a cause: nothing was registered at the start, and
+    // the ledger says so rather than leaving it unexplained.
+    let unattributed = bucket["idle"]["unattributed_s"].as_f64().unwrap_or(-1.0);
+    assert_eq!(
+        unattributed, 0.0,
+        "some idle time had no cause the ledger could name: {bucket}\nthe daemon's log:\n{}",
+        daemon.log()
+    );
+
+    let _ = live.kill();
+    let _ = live.wait();
+}
+
+/// With nothing registered, the box's idleness is named.
+#[test]
+fn the_ledger_names_the_idleness() {
+    let _serial = serial_gate();
+    let daemon = DaemonUnderTest::start_named("ledger-idleness", &["--floor", "1G"]);
+    std::thread::sleep(Duration::from_secs(3));
+
+    let buckets = ledger(&daemon);
+    let bucket = buckets.last().expect("there is an hour");
+    let reasons = bucket["idle"]["by_reason"].as_object().cloned().unwrap_or_default();
+    assert!(
+        reasons.contains_key("no_work_registered"),
+        "the ledger did not say why the box was idle: {bucket}"
+    );
+    assert_eq!(
+        bucket["idle"]["unattributed_s"].as_f64().unwrap_or(-1.0),
+        0.0,
+        "some idle time had no cause the ledger could name: {bucket}"
+    );
+}
